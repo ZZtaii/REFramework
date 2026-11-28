@@ -411,10 +411,29 @@ ScriptState::~ScriptState() {
         std::erase_if(s_delegates, [](auto& pair) { return pair.second->owner.expired(); });
     }
 
-    std::scoped_lock _{m_execution_mutex};
-    for (auto&& [fn, hook_ids] : m_hooks) {
-        for (auto&& id : hook_ids) {
-            g_hookman.remove(fn, id);
+    // remove() waits for in-flight callbacks, and our callbacks wait for m_execution_mutex, so don't hold it
+    // while removing. Drop the Lua references under the lock instead: callbacks that get the lock afterwards
+    // see `released` and return without touching Lua, and remove() then only destroys empty holders.
+    decltype(m_hooks) hooks{};
+
+    {
+        std::scoped_lock _{m_execution_mutex};
+
+        for (auto&& [fn, installed] : m_hooks) {
+            for (auto&& hook : installed) {
+                hook.callbacks->pre_cb = sol::protected_function{};
+                hook.callbacks->post_cb = sol::protected_function{};
+                hook.callbacks->released = true;
+            }
+        }
+
+        hooks = std::move(m_hooks);
+    }
+
+    // Once every remove() returns, none of this state's callbacks can be running or start again.
+    for (auto&& [fn, installed] : hooks) {
+        for (auto&& hook : installed) {
+            g_hookman.remove(fn, hook.id);
         }
     }
 }
@@ -496,6 +515,7 @@ void ScriptState::on_frame() {
         for (auto& fn : m_on_frame_fns.get()) {
             auto result = handle_protected_result(fn());
 
+
             if (should_remove_hook(result)) {
                 m_on_frame_fns.remove(fn);
             }
@@ -517,6 +537,7 @@ void ScriptState::on_draw_ui() {
         auto guard = m_on_draw_ui_fns.acquire_iteration();
         for (auto& fn : m_on_draw_ui_fns.get()) {
             auto result = handle_protected_result(fn());
+
 
             if (should_remove_hook(result)) {
                 m_on_draw_ui_fns.remove(fn);
@@ -565,6 +586,7 @@ void ScriptState::on_pre_application_entry(size_t hash) {
             for (auto it = range.first; it != range.second; ++it) {
                 auto result = handle_protected_result(it->second());
 
+
                 if (should_remove_hook(result)) {
                     to_remove.emplace_back(it->second);
                 }
@@ -600,6 +622,7 @@ void ScriptState::on_application_entry(size_t hash) {
 
                 for (auto it = range.first; it != range.second; ++it) {
                     auto result = handle_protected_result(it->second());
+
 
                     if (should_remove_hook(result)) {
                         to_remove.emplace_back(it->second);
@@ -652,6 +675,7 @@ void ScriptState::on_application_entry(size_t hash) {
                 lua_gc(m_lua, LUA_GCCOLLECT);
                 break;
         };
+
     }
 }
 
@@ -764,21 +788,27 @@ void ScriptState::install_hooks() {
     for (; !m_hooks_to_add.empty(); m_hooks_to_add.pop_front()) {
         auto hookdef = m_hooks_to_add.front();
         auto fn = hookdef.fn;
-        auto pre_cb = hookdef.pre_cb;
-        auto post_cb = hookdef.post_cb;
+        auto callbacks = std::make_shared<HookCallbacks>(HookCallbacks{hookdef.pre_cb, hookdef.post_cb});
         auto ignore_jmp_object = hookdef.ignore_jmp_obj;
         const auto hookman_data = HookManager::EitherOr{hookdef.obj, hookdef.fn, ignore_jmp_object.is<bool>() ? ignore_jmp_object.as<bool>() : false};
         auto id = g_hookman.add_either_or(
             hookman_data,
-            [pre_cb, state = this](auto& args, auto& arg_tys, uintptr_t ret_addr) -> HookManager::PreHookResult {
+            [callbacks, state = this](auto& args, auto& arg_tys, uintptr_t ret_addr) -> HookManager::PreHookResult {
                 using PreHookResult = HookManager::PreHookResult;
 
                 auto _ = state->scoped_lock();
                 auto result = PreHookResult::CALL_ORIGINAL;
 
+                // The state is being destroyed; its Lua references are gone.
+                if (callbacks->released) {
+                    return result;
+                }
+
                 if (ScriptRunner::get()->is_online_match()) {
                     return result;
                 }
+
+                auto& pre_cb = callbacks->pre_cb;
 
                 try {
                     state->push_hook_storage(std::hash<std::thread::id>{}(std::this_thread::get_id()));
@@ -813,6 +843,7 @@ void ScriptState::install_hooks() {
                         auto arg = script_args[i + 1];
                         args[i] = (uintptr_t)arg.get<void*>();
                     }
+
                 } catch (const std::exception& e) {
                     ScriptRunner::get()->spew_error(e.what());
                 } catch (...) {
@@ -821,8 +852,13 @@ void ScriptState::install_hooks() {
 
                 return result;
             },
-            [post_cb, state = this](auto& ret_val, auto* ret_ty, uintptr_t ret_addr) {
+            [callbacks, state = this](auto& ret_val, auto* ret_ty, uintptr_t ret_addr) {
                 auto _ = state->scoped_lock();
+
+                // The state is being destroyed; its Lua references are gone.
+                if (callbacks->released) {
+                    return;
+                }
                 
                 if (ScriptRunner::get()->is_online_match()) {
                     return;
@@ -830,6 +866,8 @@ void ScriptState::install_hooks() {
 
                 const auto thash = std::hash<std::thread::id>{}(std::this_thread::get_id());
                 utility::ScopeGuard sg{[state, thash] { state->pop_hook_storage(thash); }};
+
+                auto& post_cb = callbacks->post_cb;
 
                 try {
                     state->m_current_hook_storage = state->get_hook_storage_internal(thash);
@@ -845,6 +883,7 @@ void ScriptState::install_hooks() {
                     }
 
                     ret_val = (uintptr_t)script_result.get<void*>();
+
                 } catch (const std::exception& e) {
                     ScriptRunner::get()->spew_error(e.what());
                 } catch (...) {
@@ -852,7 +891,7 @@ void ScriptState::install_hooks() {
                 }
             }
         );
-        m_hooks[fn].emplace_back(id);
+        m_hooks[fn].push_back({id, std::move(callbacks)});
     }
 }
 
@@ -1440,6 +1479,9 @@ void ScriptRunner::reset_scripts() {
     // the FirstPerson mod would attempt to hook an already hooked function
     m_main_state.reset();
     m_states.clear();
+
+    // Queued states were destroyed above; their stale pointers could match new states reusing the address.
+    m_states_to_delete.clear();
 
     m_has_any_transform_updates = false;
 
