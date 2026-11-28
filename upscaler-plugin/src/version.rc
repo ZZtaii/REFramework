@@ -1,0 +1,26 @@
+// Lets anyone tell this file apart from the original PDPerfPlugin.dll in Explorer's Properties > Details.
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1, 0, 0, 0
+PRODUCTVERSION 1, 0, 0, 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Open upscaler plugin for REFramework (DLSS, FSR, XeSS)"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "ProductName", "Open Upscaler Plugin"
+            VALUE "ProductVersion", "1.0.0"
+            VALUE "OriginalFilename", "PDPerfPlugin.dll"
+            VALUE "Comments", "Drop-in replacement for the upscaler base plugin. Not made by PureDark or praydog."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
