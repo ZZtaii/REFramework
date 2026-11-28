@@ -33,6 +33,7 @@ public:
 
     void on_draw_ui() override;
     void on_early_present() override; // early because it needs to run before VR.
+    void on_present_during_reinit(); // keeps upscaling while REFramework rebuilds its own D3D resources
     void on_post_present() override;
     void on_device_reset() override;
 
@@ -89,8 +90,13 @@ public:
         Performance,
         Balanced,
         Quality,
-        UltraPerformance
+        UltraPerformance,
+        Native // ours, not the backend's: render at full resolution and only anti-alias (DLAA)
     };
+
+    bool is_native() const {
+        return m_upscale_quality->value() == (int32_t)PDPerfQualityLevel::Native;
+    }
 
 
 private:
@@ -107,6 +113,12 @@ private:
     uint32_t get_render_width() const;
     uint32_t get_render_height() const;
     void update_motion_scale();
+    bool apply_dlss_preset();
+    void select_upscale_method(uint32_t index); // index into m_available_upscale_method_names
+
+    // Surviving swap chain rebuilds without tearing the upscaler down.
+    bool output_matches_features();
+    bool repeat_last_frame(d3d12::CommandContext& copier, ID3D12Resource* backbuffer, const D3D12_RESOURCE_DESC& bb_desc);
 
     void on_render_resource_release(sdk::renderer::RenderResource* resource);
     void finish_release_resources();
@@ -135,6 +147,23 @@ private:
 
     uint32_t m_available_upscale_type{0};
     PDUpscaleType m_upscale_type{PDUpscaleType::FSR2};
+
+    // DLSS render preset last handed to the backend plugin (0 = DLSS decides, -1 = not handed over yet).
+    int32_t m_dlss_preset_in_params{-1};
+
+    // What the upscale features were created for, to tell whether they still fit after a swap chain rebuild.
+    uint32_t m_feature_out_w{0};
+    uint32_t m_feature_out_h{0};
+    uint32_t m_feature_out_format{0};
+    void* m_feature_device{nullptr};
+    bool m_soft_reset_pending{false};
+
+    // Presents since the last upscaled one. Starts high so nothing is repeated before the first good frame.
+    static constexpr uint32_t k_max_repeated_presents = 6;
+    uint32_t m_presents_without_upscale{k_max_repeated_presents};
+
+    // The backend plugin reported that it could not upscale the last frame (shown in the menu).
+    bool m_upscale_failing{false};
 
     uint32_t m_backbuffer_inconsistency_start{};
     std::array<uint32_t, 2> m_backbuffer_size{};
@@ -216,18 +245,44 @@ private:
         ModSlider::create(generate_name("SharpnessAmount"), 0.0f, 5.0f, 0.0f)
     };
 
+    // No longer shown: native resolution is an entry in Quality Level now. Kept so that a config
+    // saved with the old checkbox ticked can be carried over (see on_config_load).
     const ModToggle::Ptr m_use_native_resolution{
         ModToggle::create(generate_name("UseNativeResolution"), false)
     };
 
-    const ModCombo::Ptr m_upscale_quality{ 
+    const ModCombo::Ptr m_upscale_quality{
         ModCombo::create(generate_name("UpscaleQuality"),
         {
-            "Performance",
-            "Balanced",
-            "Quality",
-            "Ultra Performance"
-        }, (int32_t)PDPerfQualityLevel::Balanced) 
+            // The share of the screen resolution the game renders at, per axis (the backend's table).
+            "Performance (50%)",
+            "Balanced (58%)",
+            "Quality (67%)",
+            "Ultra Performance (33%)",
+            "DLAA (100%, native resolution)"
+        }, (int32_t)PDPerfQualityLevel::Balanced)
+    };
+
+    // Index into s_dlss_preset_values in TemporalUpscaler.cpp
+    const ModCombo::Ptr m_dlss_preset{
+        ModCombo::create(generate_name("DLSSPreset"),
+        {
+            "Default",
+            "J (DLSS 4)",
+            "K (DLSS 4)",
+            "L (DLSS 4.5)",
+            "M (DLSS 4.5)"
+        }, 0)
+    };
+
+    const ModToggle::Ptr m_keep_alive{
+        ModToggle::create(generate_name("KeepAliveOnSwapchainRebuild"), true)
+    };
+
+    // The upscale method in use (a PDUpscaleType), so the next start comes up with the same one.
+    // Not drawn: "Upscale Type" in the menu sets it.
+    const ModInt32::Ptr m_saved_upscale_type{
+        ModInt32::create(generate_name("UpscaleType"), (uint32_t)PDUpscaleType::DLSS)
     };
 
      ValueList m_options{
@@ -235,6 +290,9 @@ private:
         *m_sharpness,
         *m_sharpness_amount,
         *m_use_native_resolution,
-        *m_upscale_quality
+        *m_upscale_quality,
+        *m_dlss_preset,
+        *m_keep_alive,
+        *m_saved_upscale_type
      };
 };

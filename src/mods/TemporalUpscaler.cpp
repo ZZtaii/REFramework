@@ -50,6 +50,44 @@
 
 #include "VR.hpp"
 
+namespace {
+// NVSDK_NGX_DLSS_Hint_Render_Preset values, in the order of the m_dlss_preset combo.
+constexpr std::array<int32_t, 5> s_dlss_preset_values{
+    0,  // Default
+    10, // J
+    11, // K
+    12, // L
+    13, // M
+};
+
+// SetDLSSPreset(quality, preset) is exported by PDPerfPlugin.dll but is not in its header, and old builds
+// do not have it, so it is looked up at runtime. The DLSS backend writes DLSS.Hint.Render.Preset.<quality>
+// into its NGX parameters; the other backends ignore it.
+using SetDLSSPresetFn = void(__stdcall*)(int quality, int preset);
+
+SetDLSSPresetFn get_set_dlss_preset_fn() {
+    static const auto fn = []() -> SetDLSSPresetFn {
+        const auto mod = GetModuleHandleA("PDPerfPlugin.dll");
+        return mod != nullptr ? (SetDLSSPresetFn)GetProcAddress(mod, "SetDLSSPreset") : nullptr;
+    }();
+
+    return fn;
+}
+
+// GetUpscalerStatus(id) is another optional export: 0 when the last frame was upscaled, 1 when it could
+// not be. The original PDPerfPlugin does not have it.
+using GetUpscalerStatusFn = int(__stdcall*)(int id);
+
+GetUpscalerStatusFn get_upscaler_status_fn() {
+    static const auto fn = []() -> GetUpscalerStatusFn {
+        const auto mod = GetModuleHandleA("PDPerfPlugin.dll");
+        return mod != nullptr ? (GetUpscalerStatusFn)GetProcAddress(mod, "GetUpscalerStatus") : nullptr;
+    }();
+
+    return fn;
+}
+}
+
 std::shared_ptr<TemporalUpscaler>& TemporalUpscaler::get() {
     static std::shared_ptr instance = std::make_shared<TemporalUpscaler>();
     return instance;
@@ -95,6 +133,20 @@ void TemporalUpscaler::on_config_load(const utility::Config& cfg) {
         option.config_load(cfg);
     }
 
+    // "Use Native Res (DLAA)" used to be a checkbox of its own. Carry a ticked one over to Quality Level.
+    if (m_use_native_resolution->value()) {
+        m_use_native_resolution->value() = false;
+        m_upscale_quality->value() = (int32_t)PDPerfQualityLevel::Native;
+    }
+
+    // Start with the method that was in use last time, if it is still there. Only before the first frame:
+    // later the menu is the way to change it.
+    for (uint32_t i = 0; i < m_available_upscale_method_names.size() && !m_first_frame_finished; ++i) {
+        if ((int32_t)m_available_upscale_methods[m_available_upscale_method_names[i]] == m_saved_upscale_type->value()) {
+            select_upscale_method(i);
+        }
+    }
+
     if (!ready()) {
         return;
     }
@@ -122,22 +174,30 @@ void TemporalUpscaler::on_draw_ui() {
 #else
     if (!m_backend_loaded) {
         ImGui::TextWrapped("Backend is not loaded, TemporalUpscaler will not work.");
-        ImGui::TextWrapped("Make sure you've downloaded UpscalerBasePlugin (PDPerfPlugin.dll)");
-        ImGui::TextWrapped("And the corresponding DLLs for your preferred upscaler(s) (DLSS/FSR2/XeSS)");
+        ImGui::TextWrapped("%s", "It needs PDPerfPlugin.dll in the game folder, together with the files of at least one "
+                                 "upscaler (DLSS, FSR or XeSS) that this PC can run.");
         return;
     }
 
     //ImGui::Checkbox("Enabled", &m_enabled);
     m_enabled->draw("Enabled");
 
+    if (m_first_frame_finished && !m_initialized) {
+        ImGui::TextWrapped("%s", "The upscaler could not be created (see re2_framework_log.txt). "
+                                 "It tries again when the resolution or display mode changes, or when the game is restarted.");
+    } else if (m_upscale_failing) {
+        ImGui::TextWrapped("%s", "The upscaler cannot process the picture right now (see re2_framework_log.txt), "
+                                 "so the game's own picture is shown. Try another Quality Level or Upscale Type.");
+    }
+
     if (!ready()) {
         return;
     }
-    
-    //if (ImGui::Checkbox("Use Native Res (DLAA)", &m_use_native_resolution)) {
-    if (m_use_native_resolution->draw("Use Native Res (DLAA)")) {
-        update_motion_scale();
-    }
+
+    ImGui::Text("%s: rendering %ux%u, output %ux%u%s",
+        m_available_upscale_method_names[m_available_upscale_type].c_str(),
+        get_render_width(), get_render_height(), m_backbuffer_size[0], m_backbuffer_size[1],
+        is_native() ? " (DLAA)" : "");
 
     //if (ImGui::Checkbox("Sharpness", &m_sharpness)) {
     if (m_sharpness->draw("Sharpness")) {
@@ -158,16 +218,13 @@ void TemporalUpscaler::on_draw_ui() {
     }
     
     if (ImGui::Combo("Upscale Type", (int*)&m_available_upscale_type, imgui_combo_names.data(), imgui_combo_names.size())) {
-        if (m_available_upscale_type < 0 || m_available_upscale_type > m_available_upscale_method_names.size()) {
-            m_available_upscale_type = 0;
-            m_upscale_type = (PDUpscaleType)m_available_upscale_methods[m_available_upscale_method_names[0]];
-        } else {
-            m_upscale_type = (PDUpscaleType)m_available_upscale_methods[m_available_upscale_method_names[m_available_upscale_type]];
-        }
+        select_upscale_method(m_available_upscale_type < m_available_upscale_method_names.size() ? m_available_upscale_type : 0);
+        // Remembered for the next start (see on_config_load).
+        m_saved_upscale_type->value() = (int32_t)m_upscale_type;
 
+        // The next present creates the features again, for the new method.
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         release_upscale_features();
-        init_upscale_features();
     }
 
     /*if (ImGui::Combo("Quality Level", (int*)&m_upscale_quality, "Performance\0Balanced\0Quality\0UltraPerformance\0")) {
@@ -176,18 +233,74 @@ void TemporalUpscaler::on_draw_ui() {
         init_upscale_features();
     }*/
 
-    if (m_upscale_quality->draw("Quality Level")) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        release_upscale_features();
-        init_upscale_features();
+    // Listed from the highest render resolution to the lowest. The stored value keeps the backend's own
+    // numbering, so settings saved by other builds still mean the same thing.
+    static constexpr std::array<int32_t, 5> quality_order{
+        PDPerfQualityLevel::Native,
+        PDPerfQualityLevel::Quality,
+        PDPerfQualityLevel::Balanced,
+        PDPerfQualityLevel::Performance,
+        PDPerfQualityLevel::UltraPerformance,
+    };
+
+    auto& quality = m_upscale_quality->value();
+    const auto& quality_names = m_upscale_quality->options();
+    auto quality_changed = false;
+
+    if (ImGui::BeginCombo("Quality Level", quality_names[quality])) {
+        for (const auto level : quality_order) {
+            if (ImGui::Selectable(quality_names[level], level == quality) && level != quality) {
+                quality = level;
+                quality_changed = true;
+            }
+        }
+
+        ImGui::EndCombo();
+    } else if (ImGui::IsItemHovered()) {
+        // Always through "%s": SetTooltip takes a printf format, and a stray percent sign in it aborts the game.
+        ImGui::SetTooltip("%s", "The percentage is the share of the screen resolution the game renders at, in each direction.\n"
+                                "Below 100% the picture is upscaled. DLAA renders at full resolution and only smooths edges.");
     }
 
-    ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+    if (quality_changed) {
+        // The next present creates the features again, for the new level.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        release_upscale_features();
+    }
+
+    if (m_upscale_type == PDUpscaleType::DLSS) {
+        if (get_set_dlss_preset_fn() == nullptr) {
+            ImGui::TextDisabled("DLSS Preset: this PDPerfPlugin.dll cannot set presets");
+        } else {
+            // The next present creates the DLSS feature again, with the new preset.
+            if (m_dlss_preset->draw("DLSS Preset")) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                release_upscale_features();
+            }
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s",
+                    "Applies to every Quality Level, DLAA included.\n"
+                    "Default: DLSS picks. NVIDIA's defaults are K for DLAA, Quality and Balanced,\n"
+                    "M for Performance and L for Ultra Performance.\n"
+                    "J/K: DLSS 4 models. L/M: DLSS 4.5 models, made for the lower render sizes;\n"
+                    "at native resolution they can ghost on menus and other things that move without motion vectors.\n"
+                    "This is a request: a nvngx_dlss.dll that is too old for a preset uses its own default instead."
+                );
+            }
+        }
+    }
 
     if (ImGui::TreeNode("Debug Options")) {
         ImGui::Checkbox("Upscale", &m_upscale);
         ImGui::Checkbox("Jitter", &m_jitter);
         ImGui::Checkbox("Allow Engine TAA", &m_allow_taa);
+
+        m_keep_alive->draw("Keep upscaling through swap chain rebuilds");
+
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", "Stops the un-upscaled picture flashing when the pause menu opens or a match loads.");
+        }
 
         ImGui::SliderInt("Displayed Scene", &m_displayed_scene, 0, 1);
         ImGui::DragFloat("Jitter Scale X", &m_jitter_scale[0], 0.01f, -5.0f, 5.0f);
@@ -338,8 +451,21 @@ void TemporalUpscaler::on_early_present() {
         }
     }
 
+    // The swap chain was rebuilt. If the output is still the same size and format, everything the upscaler
+    // needs is still valid, so it keeps running instead of being torn down and showing un-upscaled frames.
+    if (m_soft_reset_pending) {
+        m_soft_reset_pending = false;
+
+        if (!output_matches_features()) {
+            spdlog::info("[TemporalUpscaler] Swap chain rebuilt with a different output, recreating upscale features");
+            release_upscale_features();
+        }
+    }
+
     if (m_wants_reinitialize) {
-        init_upscale_features();
+        // The flag is cleared last, so ready() stays false for the game's threads until the features exist
+        // again. On failure the upscaler stays off until the next device reset or setting change asks again.
+        m_initialized = init_upscale_features();
         m_wants_reinitialize = false;
         return;
     }
@@ -348,7 +474,9 @@ void TemporalUpscaler::on_early_present() {
         return;
     }
 
-    if (m_eye_states[0].scene_layer == nullptr) {
+    const auto has_scene_layer = m_eye_states[0].scene_layer != nullptr;
+
+    if (!has_scene_layer && !m_is_d3d12) {
         return;
     }
 
@@ -375,6 +503,16 @@ void TemporalUpscaler::on_early_present() {
 
         auto& copier = m_copiers[swapchain->GetCurrentBackBufferIndex() % m_copiers.size()];
         copier.wait(INFINITE);
+
+        if (!has_scene_layer) {
+            repeat_last_frame(copier, backbuffer.Get(), bb_desc);
+            copier.execute();
+            return;
+        }
+
+        // After presents the upscaler never saw, its history no longer lines up with the motion vectors.
+        const auto reset_history = m_presents_without_upscale >= 2;
+        bool upscaled = false;
 
         if (vr_enabled && is_vr_multipass) {
             for (auto& state : m_eye_states) {
@@ -537,7 +675,7 @@ void TemporalUpscaler::on_early_present() {
                 UpscaleParams params{};
                 params.id = (int)evaluate_id;
                 params.execute = true;
-                params.reset = false;
+                params.reset = reset_history;
                 params.color = state.color.Get();
                 params.motionVector = sdk::GameIdentity::get().tdb_ver() <= 67 ? state.motion_vectors_dmc5.texture.Get() : state.motion_vectors.Get();
                 params.depth = state.depth.Get();
@@ -565,9 +703,25 @@ void TemporalUpscaler::on_early_present() {
                     //params.renderSizeX, params.renderSizeY, params.sharpness, params.jitterOffsetX, params.jitterOffsetY, params.motionScaleX, params.motionScaleY, params.reset, params.nearPlane, params.farPlane, params.verticalFOV, params.execute);
 
                 if (i == 0) {
+                    // A plugin that can say so reports when it could not upscale this frame. Its texture then
+                    // still holds an older picture, and copying that would show a frozen game.
+                    const auto get_status = get_upscaler_status_fn();
+                    m_upscale_failing = get_status != nullptr && get_status((int)evaluate_id) == 1;
+
+                    if (m_upscale_failing) {
+                        continue;
+                    }
+
                     copier.copy((ID3D12Resource*)m_upscaled_textures[evaluate_index], backbuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PRESENT);
+                    upscaled = true;
                 }
             }
+        }
+
+        if (upscaled) {
+            m_presents_without_upscale = 0;
+        } else {
+            repeat_last_frame(copier, backbuffer.Get(), bb_desc);
         }
 
         copier.execute();
@@ -617,12 +771,32 @@ bool TemporalUpscaler::on_first_frame() {
     }
 
     if (!init_upscale_features()) {
-        return false;
+        // The first method in the list cannot start on this PC (wrong card, old driver).
+        // Try the others before giving up, or the menu would never offer them.
+        auto started = false;
+
+        for (uint32_t i = 0; i < m_available_upscale_method_names.size() && !started; ++i) {
+            if (i != m_available_upscale_type) {
+                select_upscale_method(i);
+                started = init_upscale_features();
+            }
+        }
+
+        if (!started) {
+            return false;
+        }
     }
 
     m_initialized = true;
 
     return true;
+}
+
+void TemporalUpscaler::select_upscale_method(uint32_t index) {
+    m_available_upscale_type = index;
+    m_upscale_type = (PDUpscaleType)m_available_upscale_methods[m_available_upscale_method_names[index]];
+    // The original PDPerfPlugin makes a new backend for the new method, so the preset is handed over again.
+    m_dlss_preset_in_params = -1;
 }
 
 bool TemporalUpscaler::init_upscale_features() {
@@ -652,6 +826,12 @@ bool TemporalUpscaler::init_upscale_features() {
         out_w = bb_desc.Width;
         out_h = bb_desc.Height;
         out_format = bb_desc.Format;
+
+        // Remembered so a later swap chain rebuild can tell whether these features still fit.
+        m_feature_out_w = out_w;
+        m_feature_out_h = out_h;
+        m_feature_out_format = out_format;
+        m_feature_device = hook->get_device();
 
         uint32_t copier_index = 0;
         for (auto& copier : m_copiers) {
@@ -689,7 +869,9 @@ bool TemporalUpscaler::init_upscale_features() {
     InitParams params{};
     params.id = get_evaluate_id(0);
     params.upscaleMethod = m_upscale_type;
-    params.qualityLevel = m_upscale_quality->value();
+    // The backend only knows the four scaled levels. Native resolution runs on a Balanced feature,
+    // as it always did with the old checkbox, and is simply handed full-size frames.
+    params.qualityLevel = is_native() ? (int32_t)PDPerfQualityLevel::Balanced : m_upscale_quality->value();
     params.displaySizeX = out_w;
     params.displaySizeY = out_h;
     params.format = out_format;
@@ -705,6 +887,25 @@ bool TemporalUpscaler::init_upscale_features() {
     if (VR::get()->is_hmd_active()) {
         params.id = get_evaluate_id(1);
         m_upscaled_textures[1] = InitUpscaler(&params);
+    }
+
+    // The original PDPerfPlugin only has a DLSS backend to give the preset to once a feature exists.
+    // So the preset is handed over after the first InitUpscaler, and the feature(s) are then made once more.
+    if (m_upscaled_textures[0] != nullptr && apply_dlss_preset()) {
+        ReleaseUpscaleFeature(get_evaluate_id(0));
+        params.id = get_evaluate_id(0);
+        m_upscaled_textures[0] = InitUpscaler(&params);
+
+        if (m_upscaled_textures[1] != nullptr) {
+            ReleaseUpscaleFeature(get_evaluate_id(1));
+            params.id = get_evaluate_id(1);
+            m_upscaled_textures[1] = InitUpscaler(&params);
+        }
+    }
+
+    if (m_upscaled_textures[0] == nullptr) {
+        spdlog::error("[TemporalUpscaler] The upscaler could not be created");
+        return false;
     }
 
     update_motion_scale();
@@ -747,6 +948,9 @@ void TemporalUpscaler::release_upscale_features() {
     }
 
     m_wants_reinitialize = true;
+    // The next features start with an empty output texture: nothing of theirs may be repeated yet.
+    m_presents_without_upscale = k_max_repeated_presents;
+
     for (auto& copier : m_copiers) {
         copier.reset();
     }
@@ -775,9 +979,102 @@ void TemporalUpscaler::on_post_present() {
     }
 }
 
+// Hands the DLSS preset chosen in the menu to the backend plugin. Returns true when it changed,
+// meaning the DLSS feature(s) must be created again to pick it up.
+bool TemporalUpscaler::apply_dlss_preset() {
+    const auto set_preset = get_set_dlss_preset_fn();
+
+    if (m_upscale_type != PDUpscaleType::DLSS || set_preset == nullptr) {
+        return false;
+    }
+
+    const auto index = m_dlss_preset->value();
+    const auto wanted = index >= 0 && index < (int32_t)s_dlss_preset_values.size() ? s_dlss_preset_values[index] : 0;
+
+    if (wanted == m_dlss_preset_in_params) {
+        return false;
+    }
+
+    // One preset for every quality level: 0 Performance, 1 Balanced, 2 Quality, 3 Ultra Performance, 5 DLAA.
+    for (const auto quality : {0, 1, 2, 3, 5}) {
+        set_preset(quality, wanted);
+    }
+
+    spdlog::info("[TemporalUpscaler] DLSS preset set to {}", wanted);
+    m_dlss_preset_in_params = wanted;
+    return true;
+}
+
 void TemporalUpscaler::on_device_reset() {
+    // A swap chain rebuild only invalidates the back buffers. The upscale feature, its output texture and the
+    // scene buffers are not tied to them, so when the output keeps its size and format nothing has to be created
+    // again. That is decided on the next present, once the new buffers exist.
+    if (m_is_d3d12 && m_keep_alive->value() && m_initialized && !m_wants_reinitialize && m_upscaled_textures[0] != nullptr) {
+        // None of our copies onto the old back buffers may still be in flight.
+        for (auto& copier : m_copiers) {
+            copier.wait(2000);
+        }
+
+        m_soft_reset_pending = true;
+        return;
+    }
+
     release_upscale_features();
     m_wants_reinitialize = true;
+}
+
+bool TemporalUpscaler::output_matches_features() {
+    if (m_upscaled_textures[0] == nullptr) {
+        return false;
+    }
+
+    auto& hook = g_framework->get_d3d12_hook();
+    auto swapchain = hook->get_swap_chain();
+
+    if (swapchain == nullptr || (void*)hook->get_device() != m_feature_device) {
+        return false;
+    }
+
+    ComPtr<ID3D12Resource> backbuffer{};
+
+    if (FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer)))) {
+        return false;
+    }
+
+    const auto desc = backbuffer->GetDesc();
+    return desc.Width == m_feature_out_w && desc.Height == m_feature_out_h && (uint32_t)desc.Format == m_feature_out_format;
+}
+
+// For a present that has nothing to upscale: copies the last upscaled image onto the back buffer again, so the
+// game's un-upscaled picture does not flash through. Only for a few presents in a row; after that it is a real
+// change of screen, not a hiccup.
+bool TemporalUpscaler::repeat_last_frame(d3d12::CommandContext& copier, ID3D12Resource* backbuffer, const D3D12_RESOURCE_DESC& bb_desc) {
+    if (m_presents_without_upscale >= k_max_repeated_presents) {
+        return false;
+    }
+
+    ++m_presents_without_upscale;
+
+    if (!m_keep_alive->value() || m_upscaled_textures[0] == nullptr || VR::get()->is_hmd_active()) {
+        return false;
+    }
+
+    if (bb_desc.Width != m_feature_out_w || bb_desc.Height != m_feature_out_h || (uint32_t)bb_desc.Format != m_feature_out_format) {
+        return false;
+    }
+
+    copier.copy((ID3D12Resource*)m_upscaled_textures[0], backbuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PRESENT);
+    return true;
+}
+
+// Called by REFramework while its own D3D resources are being rebuilt after a swap chain reset. The upscaler
+// does not use those, and skipping it here would let un-upscaled frames through for a present or two.
+void TemporalUpscaler::on_present_during_reinit() {
+    if (!m_keep_alive->value() || !m_backend_loaded || !m_first_frame_finished || !m_initialized) {
+        return;
+    }
+
+    on_early_present();
 }
 
 void TemporalUpscaler::on_view_get_size(REManagedObject* scene_view, float* result) {
@@ -951,13 +1248,15 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
     const auto evaluate_index = evaluate_id - 1;
 
     const auto phase = GetJitterPhaseCount(evaluate_id);
-    const auto w = (float)GetRenderWidth(evaluate_id);
-    const auto h = (float)GetRenderHeight(evaluate_id);
+    // The size the game really renders at. With DLAA that is not the size the backend reports for the
+    // quality level, and the camera would be moved further than the upscaler is told.
+    const auto w = (float)get_render_width();
+    const auto h = (float)get_render_height();
 
     float x = 0.0f;
     float y = 0.0f;
 
-    if (m_jitter) {
+    if (m_jitter && w > 0.0f && h > 0.0f) {
         m_jitter_indices[evaluate_index]++;
         GetJitterOffset(&x, &y, m_jitter_indices[evaluate_index], phase);
 
@@ -1452,7 +1751,7 @@ void TemporalUpscaler::update_extra_scene_layer() {
 }
 
 uint32_t TemporalUpscaler::get_render_width() const {
-    if (m_use_native_resolution->value()) {
+    if (is_native()) {
         // we subtract 1 from the native res because
         // the game will create a separate color buffer we can use
         // otherwise it will be null.
@@ -1463,7 +1762,7 @@ uint32_t TemporalUpscaler::get_render_width() const {
 }
 
 uint32_t TemporalUpscaler::get_render_height() const {
-    if (m_use_native_resolution->value()) {
+    if (is_native()) {
         return m_backbuffer_size[1] - 1;
     }
     

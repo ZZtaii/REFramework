@@ -40,6 +40,7 @@ extern "C" {
 #include "mods/LooseFileLoader.hpp"
 #include "mods/LooseTextureLoader.hpp"
 #include "mods/PluginLoader.hpp"
+#include "mods/TemporalUpscaler.hpp"
 #include "mods/VR.hpp"
 #include "sdk/REGlobals.hpp"
 #include "sdk/Application.hpp"
@@ -1045,8 +1046,19 @@ void REFramework::on_frame_d3d12() {
 
     auto command_queue = m_d3d12_hook->get_command_queue();
     //spdlog::debug("on_frame (D3D12)");
-    
+
+    // After a swap chain reset REFramework rebuilds its own D3D12 resources and skips mod callbacks for a
+    // present or two. The temporal upscaler does not depend on those resources, and skipping it would let
+    // un-upscaled frames through, so it is called directly on those presents.
+    const auto present_upscaler_during_reinit = [this]() {
+        if (m_error.empty() && m_game_data_initialized && !m_first_frame_d3d_initialize) {
+            TemporalUpscaler::get()->on_present_during_reinit();
+        }
+    };
+
     if (!m_initialized) {
+        present_upscaler_during_reinit();
+
         if (!initialize()) {
             return;
         }
@@ -1104,7 +1116,8 @@ void REFramework::on_frame_d3d12() {
             do_per_frame_thing();
             // hooks don't run until after initialization, so we just render the imgui window while initalizing.
             run_imgui_frame(true);
-        } else {   
+        } else {
+            present_upscaler_during_reinit();
             return;
         }
     } else {

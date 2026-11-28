@@ -789,11 +789,12 @@ void ScriptState::install_hooks() {
         auto hookdef = m_hooks_to_add.front();
         auto fn = hookdef.fn;
         auto callbacks = std::make_shared<HookCallbacks>(HookCallbacks{hookdef.pre_cb, hookdef.post_cb});
+        const char* fn_name = fn != nullptr ? fn->get_name() : nullptr; // owned by the type database, stays valid
         auto ignore_jmp_object = hookdef.ignore_jmp_obj;
         const auto hookman_data = HookManager::EitherOr{hookdef.obj, hookdef.fn, ignore_jmp_object.is<bool>() ? ignore_jmp_object.as<bool>() : false};
         auto id = g_hookman.add_either_or(
             hookman_data,
-            [callbacks, state = this](auto& args, auto& arg_tys, uintptr_t ret_addr) -> HookManager::PreHookResult {
+            [callbacks, state = this, fn_name](auto& args, auto& arg_tys, uintptr_t ret_addr) -> HookManager::PreHookResult {
                 using PreHookResult = HookManager::PreHookResult;
 
                 auto _ = state->scoped_lock();
@@ -852,7 +853,7 @@ void ScriptState::install_hooks() {
 
                 return result;
             },
-            [callbacks, state = this](auto& ret_val, auto* ret_ty, uintptr_t ret_addr) {
+            [callbacks, state = this, fn_name](auto& ret_val, auto* ret_ty, uintptr_t ret_addr) {
                 auto _ = state->scoped_lock();
 
                 // The state is being destroyed; its Lua references are gone.
